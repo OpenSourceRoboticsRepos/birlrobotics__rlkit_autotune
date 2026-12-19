@@ -1,0 +1,65 @@
+# OSRR replication image for rlkit_autotune (RAL 2021, "Hyperparameter Auto-tuning in
+# Self-Supervised Robotic Learning", arXiv 2010.08252).
+#
+# Stack: Ubuntu 18.04, Python 3.6, MuJoCo 1.50 (free key published by Roboti) + mujoco-py
+# 1.50.1.68 rendering off-screen with OSMesa, gym 0.10.5, vitchyr/multiworld 12a05bf (Sawyer
+# push env), and this rlkit fork (RIG = beta-VAE + SAC + HER, with the ELBO-based auto-tuning
+# in rlkit/core/batch_rl_algorithm.py and rlkit/data_management/obs_dict_replay_buffer.py).
+# The paper used torch 1.1; torch 1.10.2+cu113 is used here because 1.1 has no kernels for
+# recent GPUs (sm_86). The upstream environment/docker/Dockerfile is not used: its base image
+# nvidia/cuda:9.0-cudnn7-devel-ubuntu16.04 no longer exists on Docker Hub.
+#
+# Build (from the repository root):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/birlrobotics__rlkit_autotune:demo .
+# Demo (~10 min with a GPU, also runs on CPU): short RIG run on Visual Push with and without
+#   auto-tuning, prints "[demo] RESULT: PASS|FAIL":
+#   docker run --rm --gpus all --name osrr_rlkit_autotune osrr/birlrobotics__rlkit_autotune:demo
+# Paper comparison (hours): one variant per container, results in <out>/<variant>_s<seed>/progress.csv
+#   docker run -d --gpus all --name osrr_rlkat_auto -v <out>:/out osrr/birlrobotics__rlkit_autotune:demo \
+#     python /opt/rlkit/docker/rig_push_compare.py --variant autotune --epochs 50 --seed 0 --out /out
+#   (variants: optuna = fixed Ne,Nb,Ntheta found by Optuna; autotune = ELBO auto-tuning, xi=1.142;
+#    limited_nogu = Ntheta=100 baseline), then
+#   docker run --rm -v <out>:/out osrr/birlrobotics__rlkit_autotune:demo python /opt/rlkit/docker/summarize.py /out
+FROM ubuntu:18.04
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3.6 python3.6-dev python3-distutils curl ca-certificates unzip git build-essential \
+      libosmesa6-dev libgl1-mesa-glx libgl1-mesa-dev libglew-dev libglfw3 patchelf \
+      libglib2.0-0 libsm6 libxext6 libxrender1 ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.6 /usr/bin/python && ln -sf /usr/bin/python3.6 /usr/bin/python3 \
+    && curl -sS https://bootstrap.pypa.io/pip/3.6/get-pip.py | python
+
+# MuJoCo 1.50 under /opt/mujoco (readable by the non-root user)
+RUN mkdir -p /opt/mujoco && cd /opt/mujoco \
+    && curl -sSLO https://www.roboti.us/download/mjpro150_linux.zip && unzip -q mjpro150_linux.zip && rm mjpro150_linux.zip \
+    && curl -sSL -o mjkey.txt https://www.roboti.us/file/mjkey.txt
+ENV MUJOCO_PY_MJPRO_PATH=/opt/mujoco/mjpro150 MUJOCO_PY_MJKEY_PATH=/opt/mujoco/mjkey.txt \
+    LD_LIBRARY_PATH=/opt/mujoco/mjpro150/bin
+
+RUN pip install --no-cache-dir numpy==1.19.5 scipy==1.5.4 'Cython<3' cffi==1.14.6 glfw==1.12.0 \
+      imageio==2.6.1 lockfile==0.12.2 \
+    && pip install --no-cache-dir mujoco-py==1.50.1.68
+RUN pip install --no-cache-dir torch==1.10.2+cu113 torchvision==0.11.3+cu113 \
+      -f https://download.pytorch.org/whl/cu113/torch_stable.html
+RUN pip install --no-cache-dir gym==0.10.5 gtimer==1.0.0b5 cloudpickle==0.5.2 pandas==0.25.3 \
+      psutil==5.8.0 opencv-python-headless==4.1.2.30 sk-video==1.1.10 gitpython==3.1.18 \
+      python-dateutil==2.8.2 joblib==0.14.1 boto3==1.17.112 matplotlib==3.3.4 Pillow==8.4.0 pygame==1.9.6
+
+# multiworld (Sawyer push env) at the last commit, 2020-09-16
+RUN git clone https://github.com/vitchyr/multiworld.git /opt/multiworld && cd /opt/multiworld \
+    && git checkout 12a05bfa4139f90741608ba409edebb95d7ef9ab && pip install --no-cache-dir --no-deps -e .
+
+COPY . /opt/rlkit
+RUN pip install --no-cache-dir --no-deps -e /opt/rlkit \
+    && python /opt/rlkit/docker/patch_sac.py /opt/rlkit/rlkit/torch/sac/sac.py
+
+# compile mujoco-py's Cython extension at build time and check the env renders off-screen
+RUN useradd -m -u 1000 osrr && git config --system --add safe.directory "*" && chmod -R a+rwX /usr/local/lib/python3.6/dist-packages/mujoco_py \
+    && python -c "import mujoco_py; print('mujoco_py', mujoco_py.__version__)"
+
+ENV PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+WORKDIR /opt/rlkit
+USER osrr
+CMD ["bash", "/opt/rlkit/docker/run_demo.sh"]
